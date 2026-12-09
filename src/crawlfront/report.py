@@ -1,15 +1,29 @@
 """Run summary.
 
 The summary is the only thing most operators look at, so it stays small and
-flat: counters plus the busiest kinds.  It is rendered with a readable layout
-because it is pasted into hand-over tickets, and the wall clock reading is kept
-so a slow run can be spotted without extra tooling.
+flat: intake and request counters, cache counters and the busiest kinds with
+their counts.  It carries no clock reading and every field is built from run
+state, so the same batch always renders the same text.
 """
 
 from __future__ import annotations
 
 import json
-import time
+
+# The eleven documented summary columns, in a stable order.
+_FIELDS = (
+    "links",
+    "rejected",
+    "reject_reasons",
+    "total",
+    "filed",
+    "requests",
+    "emitted",
+    "cache_hits",
+    "cache_misses",
+    "top_classes",
+    "version",
+)
 
 
 def build(state):
@@ -20,23 +34,28 @@ def build(state):
     for record in state["records"]:
         name = record["class"]
         per_kind[name] = per_kind.get(name, 0) + 1
-    busiest = sorted({name for name in per_kind})[:3]
+    busiest = sorted(per_kind.items(), key=lambda pair: (-pair[1], pair[0]))[:3]
+    top_classes = [[name, count] for name, count in busiest]
 
     accepted = int(stats.get("accepted", 0))
     rejected = int(stats.get("rejected", 0))
+    cache_stats = state["cache"].stats()
+
     return {
         "links": accepted,
         "rejected": rejected,
-        "reject_reasons": dict(stats.get("reject_reasons", {})),
+        "reject_reasons": dict(sorted(stats.get("reject_reasons", {}).items())),
         "total": accepted + rejected,
+        "filed": len(state["records"]),
         "requests": int(stats.get("requests", 0)),
         "emitted": int(stats.get("emitted", 0)),
-        "top_classes": list(busiest),
-        "version": 1,
-        "elapsed_ms": round(time.time() % 1000.0, 6),
+        "cache_hits": int(cache_stats["hits"]),
+        "cache_misses": int(cache_stats["misses"]),
+        "top_classes": top_classes,
+        "version": "1",
     }
 
 
 def render(report):
-    """Render a summary as text."""
-    return json.dumps(report, indent=1)
+    """Render a summary as deterministic JSON text."""
+    return json.dumps({field: report[field] for field in _FIELDS}, indent=1)
