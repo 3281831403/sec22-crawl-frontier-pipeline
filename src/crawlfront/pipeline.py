@@ -1,12 +1,14 @@
 """End to end wiring.
 
-``build`` turns a batch of manifest lines into the state every later call works
-against; ``plan`` answers one request; ``summarize`` and ``text`` expose the run
-summary.
+``build`` turns a batch of manifest lines into the state every later call
+works against; ``plan`` answers one request; ``summarize`` and ``text``
+expose the run summary.
 
 The intake is fed one line at a time so a very large batch never has to be
 materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+busy hour.  A rejected line is counted once under its reason and never reaches
+the records, the index or any answer.  A request that fails validation is
+refused without touching counters, cache, meter or storage.
 """
 
 from __future__ import annotations
@@ -26,14 +28,15 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     meter = meter if meter is not None else Meter()
     records = []
     reasons = {}
+    total = 0
     for line in lines:
+        total += 1
         kept, dropped = ingest_mod.parse_lines([line], meter=meter)
         records.extend(kept)
         for code, count in dropped.items():
             reasons[code] = reasons.get(code, 0) + count
-    for position, record in enumerate(records):
-        record["id"] = position
     index_obj = index_mod.build(records, meter=meter)
+    accepted = len(records)
     return {
         "capacity": capacity,
         "records": records,
@@ -41,8 +44,8 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": accepted,
+            "rejected": total - accepted,
             "reject_reasons": reasons,
             "requests": 0,
             "emitted": 0,
@@ -51,7 +54,14 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 
 def plan(state, spec):
-    """Answer one request; ``{"ok": bool, "hits": [...]}``."""
+    """Answer one request; ``{"ok": bool, "hits": [...]}``.
+
+    A malformed request returns ``{"ok": False, "hits": []}`` and leaves every
+    part of the state untouched.
+    """
+    ok, _reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "hits": []}
     hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
     state["stats"]["requests"] += 1
     state["stats"]["emitted"] += len(hits)
